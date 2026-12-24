@@ -30,6 +30,7 @@ import (
 	"github.com/cilium/cilium/pkg/maps/ctmap"
 	"github.com/cilium/cilium/pkg/node"
 	"github.com/cilium/cilium/pkg/node/types"
+	"github.com/cilium/cilium/pkg/option"
 	"github.com/cilium/cilium/pkg/policy"
 	"github.com/cilium/cilium/pkg/policy/compute"
 	testcompute "github.com/cilium/cilium/pkg/testutils/compute"
@@ -1145,4 +1146,99 @@ func TestUpdateCIDRLabelsPrefixScan(t *testing.T) {
 		}
 	}
 	assert.False(t, foundEP2Ctrl, "ep2 should not have triggered identity resolver")
+}
+
+type blockingCreatedSubscriber struct {
+	started chan uint16
+	release chan struct{}
+}
+
+func (s *blockingCreatedSubscriber) EndpointCreated(ep *endpoint.Endpoint) {
+	s.started <- ep.ID
+	<-s.release
+}
+
+func (s *blockingCreatedSubscriber) EndpointDeleted(*endpoint.Endpoint, endpoint.DeleteConfig) {}
+
+func (s *blockingCreatedSubscriber) EndpointRestored(*endpoint.Endpoint) {}
+
+// TestAddEndpointReleasesLockBeforeCallbacks verifies that AddEndpoint does not
+// hold mgr.mutex across EndpointCreated callbacks, so a blocking subscriber
+// (e.g. ztunnel enrollment while ztunnel is unavailable) cannot block expose()
+// and stall creation or lookup of other endpoints.
+func TestAddEndpointReleasesLockBeforeCallbacks(t *testing.T) {
+	prevDryMode := option.Config.DryMode
+	option.Config.DryMode = true
+	t.Cleanup(func() { option.Config.DryMode = prevDryMode })
+
+	logger := hivetest.Logger(t)
+	s := setupEndpointManagerSuite(t)
+	mgr := New(logger, nil, &dummyEpSyncher{}, nil, nil, nil, defaultEndpointManagerConfig)
+
+	sub := &blockingCreatedSubscriber{
+		started: make(chan uint16, 2),
+		release: make(chan struct{}),
+	}
+	mgr.Subscribe(sub)
+	defer mgr.Unsubscribe(sub)
+
+	model1 := newTestEndpointModel(0, endpoint.StateReady)
+	ep1, err := endpoint.NewEndpointFromChangeModel(makeTestEndpointParams(logger, s), nil, &endpoint.FakeEndpointProxy{}, model1, nil)
+	require.NoError(t, err)
+	ep1.IPv4 = netip.MustParseAddr("10.20.30.51")
+
+	addErr := make(chan error, 1)
+	go func() {
+		addErr <- mgr.AddEndpoint(ep1)
+	}()
+
+	var ep1ID uint16
+	select {
+	case ep1ID = <-sub.started:
+	case <-time.After(5 * time.Second):
+		close(sub.release)
+		t.Fatal("timed out waiting for EndpointCreated callback to start")
+	}
+
+	// Ensure release is always closed even if assertions fail so AddEndpoint exits cleanly.
+	released := false
+	defer func() {
+		if !released {
+			close(sub.release)
+			<-addErr
+		}
+		mgr.WaitEndpointRemoved(ep1)
+	}()
+
+	model2 := newTestEndpointModel(0, endpoint.StateReady)
+	ep2, err := endpoint.NewEndpointFromChangeModel(makeTestEndpointParams(logger, s), nil, &endpoint.FakeEndpointProxy{}, model2, nil)
+	require.NoError(t, err)
+	ep2.IPv4 = netip.MustParseAddr("10.20.30.52")
+
+	// expose() acquires mgr.mutex.Lock() (as AddEndpoint does for a second pod).
+	// If AddEndpoint still held RLock across EndpointCreated, this would block indefinitely.
+	exposeDone := make(chan error, 1)
+	go func() {
+		exposeDone <- mgr.expose(ep2)
+	}()
+
+	select {
+	case err := <-exposeDone:
+		require.NoError(t, err)
+		defer mgr.WaitEndpointRemoved(ep2)
+	case <-time.After(2 * time.Second):
+		close(sub.release)
+		released = true
+		<-addErr
+		require.NoError(t, <-exposeDone)
+		mgr.WaitEndpointRemoved(ep2)
+		t.Fatal("mgr.expose blocked while EndpointCreated callback was running (mgr.mutex held across subscriber callback)")
+	}
+
+	// Lookups must also remain unblocked while EndpointCreated is running.
+	require.NotNil(t, mgr.LookupCiliumID(ep1ID))
+
+	close(sub.release)
+	released = true
+	require.NoError(t, <-addErr)
 }

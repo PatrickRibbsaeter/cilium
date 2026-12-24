@@ -831,10 +831,15 @@ func (mgr *endpointManager) AddEndpoint(ep *endpoint.Endpoint) (err error) {
 	}
 
 	mgr.mutex.RLock()
-	for s := range mgr.subscribers {
+	// Subscribers may block (for example, ztunnel enrollment when ztunnel is
+	// unavailable). Do not hold the manager lock across callbacks so concurrent
+	// expose() and lookups are not stalled, matching RemoveEndpoint and
+	// RestoreEndpoint.
+	subscribers := maps.Clone(mgr.subscribers)
+	mgr.mutex.RUnlock()
+	for s := range subscribers {
 		s.EndpointCreated(ep)
 	}
-	mgr.mutex.RUnlock()
 
 	return nil
 }
